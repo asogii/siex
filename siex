@@ -317,7 +317,7 @@ _do_start() {
     printf ':%s\n' "$marker" > "$pfile.tmp"
     mv "$pfile.tmp" "$pfile"
 
-    if [ -n "$bin_file" ] && [ "$is_script" -eq 1 ] && [ -r "/proc/self/fd/0" ]; then
+    if [ -n "$bin_file" ] && [ "$is_script" -eq 1 ] && [[ "$OSTYPE" == "linux"* ]] && [ -r "/proc/self/fd/0" ]; then
         # Script on Linux: hold inode via open FD, unlink BEFORE exec.
         # The interpreter reads /proc/self/fd/$bin_fd directly — zero race, zero sleep.
         local bin_fd
@@ -325,7 +325,7 @@ _do_start() {
         rm -f "$bin_file"
         shift
         (
-            trap '' HUP
+            trap '' HUP INT QUIT
             export "$MARKER_NAME=$marker"
             exec "/proc/self/fd/$bin_fd" "$@"
         ) < /dev/null >> "$output" 2>&1 &
@@ -336,7 +336,7 @@ _do_start() {
         # Direct subshell exec (no nohup/bash -c wrapper):
         # target environ is updated atomically only when execve("$@") completes.
         (
-            trap '' HUP
+            trap '' HUP INT QUIT
             export "$MARKER_NAME=$marker"
             exec "$@"
         ) < /dev/null >> "$output" 2>&1 &
