@@ -262,6 +262,7 @@ _do_start() {
     local cmd_bin="$1"
     local bin_file=""
     local is_script=0
+    local need_sh=0
 
     if _check_process "$name"; then
         log "[$name] already running"
@@ -303,12 +304,20 @@ _do_start() {
         fi
         chmod +x "$bin_file" || { rm -f "$bin_file"; return 1; }
 
-        local magic=""
-        LC_ALL=C IFS= read -r -n 2 magic < "$bin_file" 2>/dev/null
-        [[ "$magic" == "#!" ]] && is_script=1
-
         shift
         set -- "$bin_file" "$@"
+    fi
+
+    local target_file="$1"
+    if [ -n "$bin_file" ] || { [[ "$target_file" == */* ]] && [ -f "$target_file" ]; }; then
+        local magic=""
+        LC_ALL=C IFS= read -r -n 4 magic < "$target_file" 2>/dev/null
+        if [[ "$magic" == "#!"* ]]; then
+            is_script=1
+        elif [[ "$magic" != $'\x7fELF' ]]; then
+            is_script=1
+            need_sh=1
+        fi
     fi
 
     local now marker new_pid
@@ -318,23 +327,25 @@ _do_start() {
     mv "$pfile.tmp" "$pfile"
 
     if [ -n "$bin_file" ] && [ "$is_script" -eq 1 ] && [[ "$OSTYPE" == "linux"* ]] && [ -r "/proc/self/fd/0" ]; then
-        # Script on Linux: hold inode via open FD, unlink BEFORE exec.
-        # The interpreter reads /proc/self/fd/$bin_fd directly — zero race, zero sleep.
         local bin_fd
         exec {bin_fd}< "$bin_file" || { rm -f "$bin_file"; return 1; }
         rm -f "$bin_file"
         shift
+        if [ "$need_sh" -eq 1 ]; then
+            set -- /bin/sh "/proc/self/fd/$bin_fd" "$@"
+        else
+            set -- "/proc/self/fd/$bin_fd" "$@"
+        fi
         (
             trap '' HUP INT QUIT
             export "$MARKER_NAME=$marker"
-            exec "/proc/self/fd/$bin_fd" "$@"
+            exec "$@"
         ) < /dev/null >> "$output" 2>&1 &
         new_pid=$!
         exec {bin_fd}<&-
         bin_file=""
     else
-        # Direct subshell exec (no nohup/bash -c wrapper):
-        # target environ is updated atomically only when execve("$@") completes.
+        [ "$need_sh" -eq 1 ] && set -- /bin/sh "$@"
         (
             trap '' HUP INT QUIT
             export "$MARKER_NAME=$marker"
@@ -348,8 +359,6 @@ _do_start() {
     log "[$name] started (pid: $new_pid)"
 
     if [ -n "$bin_file" ]; then
-        # Wait until execve completes (exact marker match in target environ)
-        # or child exits early. For ELF binaries, image is already mapped -> safe to unlink now.
         local deadline
         _now_epoch; deadline=$((REPLY + 5))
         while kill -0 "$new_pid" 2>/dev/null; do
@@ -361,7 +370,6 @@ _do_start() {
             sleep 0.02 2>/dev/null || sleep 1
         done
 
-        # Fallback only for shebang scripts on systems without /proc/self/fd (e.g. FreeBSD).
         if [ "$is_script" -eq 1 ] && kill -0 "$new_pid" 2>/dev/null; then
             sleep 0.2 2>/dev/null || sleep 1
         fi
@@ -430,7 +438,7 @@ _validate_and_start() {
     local cmd_args=() arg
     while IFS= read -r -d '' arg; do
         cmd_args+=("$arg")
-    done < <(bash -c "set -- $cmd; for x in \"\$@\"; do printf '%s\0' \"\$x\"; done" 2>/dev/null)
+    done < <(bash -c "set -- $cmd; for x in \"\$@\"; do printf '%s\0' \"\$x\"; done")
 
     if [ ${#cmd_args[@]} -eq 0 ]; then
         log "[$name] error: failed to parse command"
