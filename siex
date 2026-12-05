@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # ==========================================
 # siex
@@ -12,47 +12,61 @@ KILL_WAIT=${SIEX_KILL_WAIT_TIME:-10}
 LOCK_TIMEOUT=${SIEX_LOCK_TIMEOUT:-600}
 LOG_TZ=${SIEX_LOG_TZ:-}
 
-MARKER_NAME="__SIEX_${USER}_GUARD_UUID__"
+MARKER_NAME="__SIEX_${EUID}_GUARD_UUID__"
 STATE_DIR="$ROOT_PATH/states"
+_ACTIVE_LOCK=""
 
-mkdir -p "$STATE_DIR"
-cd "$STATE_DIR" || exit 1
+mkdir -p "$STATE_DIR" || exit 1
 
-DATE_FMT='+%F %T.%N'
-[ "$(date +%N 2>/dev/null)" = "N" ] && DATE_FMT='+%F %T'
+DATE_FMT='+%F %T'
+[[ "$(date +%N 2>/dev/null)" =~ ^[0-9]+$ ]] && DATE_FMT='+%F %T.%N'
+
+_now_str() {
+    if [ -n "$LOG_TZ" ]; then
+        TZ="$LOG_TZ" date "$DATE_FMT"
+    else
+        date "$DATE_FMT"
+    fi
+}
+
+_now_epoch() {
+    if [ -n "${EPOCHSECONDS:-}" ]; then
+        REPLY=$EPOCHSECONDS
+    else
+        printf -v REPLY '%(%s)T' -1 2>/dev/null || REPLY=$(date +%s)
+    fi
+}
+
 log() {
-    echo "[$(TZ=$LOG_TZ date "$DATE_FMT")] $@"
+    printf '[%s] %s\n' "$(_now_str)" "$*"
 }
 
 _trim() {
-    local var="$*"
+    local var="$1"
     var="${var#"${var%%[![:space:]]*}"}"
     var="${var%"${var##*[![:space:]]}"}"
-    echo -n "$var"
+    REPLY="$var"
 }
 
 _is_valid_name() {
     local name="$1"
-    if [[ ! "$name" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-        return 1
-    fi
-    return 0
+    [[ "$name" =~ ^[a-zA-Z0-9._-]+$ ]] && [[ "$name" != "." && "$name" != ".." ]]
 }
 
 _scan_config_integrity() {
     [ ! -f "$CONFIG_FILE" ] && return 0
-    
+
     local seen_names=" "
     local has_error=0
     local line_num=0
-    
-    while read -r line; do
+    local line name
+
+    while IFS= read -r line || [ -n "$line" ]; do
         ((line_num++))
         [[ "$line" =~ ^[[:space:]]*# ]] && continue
         [[ "$line" != *"|"* ]] && continue
-        
-        local name="${line%%|*}"
-        name=$(_trim "$name")
+
+        _trim "${line%%|*}"; name="$REPLY"
         [ -z "$name" ] && continue
 
         if ! _is_valid_name "$name"; then
@@ -64,66 +78,112 @@ _scan_config_integrity() {
             log "error: config line $line_num: duplicate service name '$name'"
             has_error=1
         fi
-        
+
         seen_names="$seen_names$name "
     done < "$CONFIG_FILE"
 
-    if [ $has_error -eq 1 ]; then
-        return 1
-    fi
-    return 0
+    return "$has_error"
+}
+
+_find_config_line() {
+    local target="$1"
+    local line name
+    REPLY=""
+
+    [ ! -f "$CONFIG_FILE" ] && return 1
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        [[ "$line" != *"|"* ]] && continue
+        _trim "${line%%|*}"; name="$REPLY"
+        if [[ "$name" == "$target" ]]; then
+            REPLY="$line"
+            return 0
+        fi
+    done < "$CONFIG_FILE"
+
+    return 1
 }
 
 _get_marker() {
-    local pid=$1
-    local LC_ALL=C 
-    
+    local pid="$1"
+    local LC_ALL=C
+    REPLY=""
+
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+
     if [[ "$OSTYPE" == "freebsd"* ]]; then
         if command -v procstat >/dev/null 2>&1; then
-            procstat -e "$pid" 2>/dev/null | tr ' ' '\n' | grep "^${MARKER_NAME}=" | cut -d= -f2
+            REPLY=$(procstat -e "$pid" 2>/dev/null | tr ' ' '\n' | awk -F= -v k="$MARKER_NAME" '$1==k {print $2; exit}')
         fi
+    elif [ -r "/proc/$pid/environ" ]; then
+        local kv prefix="${MARKER_NAME}="
+        while IFS= read -r -d '' kv || [ -n "$kv" ]; do
+            if [[ "$kv" == "$prefix"* ]]; then
+                REPLY="${kv#"$prefix"}"
+                return 0
+            fi
+        done 2>/dev/null < "/proc/$pid/environ"
     else
-        if [ -f "/proc/$pid/environ" ]; then
-            tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep "^${MARKER_NAME}=" | cut -d= -f2
-        else
-            ps -p "$pid" -eww 2>/dev/null | tr ' ' '\n' | grep "^${MARKER_NAME}=" | cut -d= -f2
-        fi
+        REPLY=$(ps eww -p "$pid" 2>/dev/null | tr ' ' '\n' | awk -F= -v k="$MARKER_NAME" '$1==k {print $2; exit}')
     fi
+
+    [ -n "$REPLY" ]
 }
 
 _download_file() {
-    local url=$1
-    local out=$2
+    local url="$1"
+    local out="$2"
+    local rc=1
     log "downloading $url..."
-    
+
     if command -v curl >/dev/null 2>&1; then
-        curl -sL -o "$out" "$url"
+        curl -fsSL -o "$out" "$url"; rc=$?
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$out" "$url"
+        wget -qO "$out" "$url"; rc=$?
     elif command -v fetch >/dev/null 2>&1; then
-        fetch -q -o "$out" "$url"
+        fetch -q -o "$out" "$url"; rc=$?
     else
         log "error: no download tool found"
         return 1
     fi
 
-    if [ ! -s "$out" ]; then
-        log "error: downloaded file is empty"
+    if [ "$rc" -ne 0 ] || [ ! -s "$out" ]; then
+        log "error: download failed or file is empty"
         rm -f "$out"
         return 1
     fi
 }
 
+_release_lock() {
+    if [ -n "$_ACTIVE_LOCK" ]; then
+        rmdir "$_ACTIVE_LOCK" 2>/dev/null
+        _ACTIVE_LOCK=""
+    fi
+}
+
 _with_lock() {
-    local name=$1; local action=$2; shift 2
+    local name="$1" action="$2"; shift 2
+
+    if ! _is_valid_name "$name"; then
+        log "error: invalid name '$name'. Allowed: [a-zA-Z0-9._-]"
+        return 1
+    fi
+
     local lock="$STATE_DIR/$name.lock"
 
     if [ -d "$lock" ]; then
-        local mtime=$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null)
-        local now=$(date +%s)
-        if [ $((now - mtime)) -gt $LOCK_TIMEOUT ]; then
-            log "[$name] lock timed out, breaking it."
-            rmdir "$lock" 2>/dev/null
+        local mtime now
+        mtime=$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null)
+        if [[ "$mtime" =~ ^[0-9]+$ ]]; then
+            _now_epoch; now=$REPLY
+            if (( now - mtime > LOCK_TIMEOUT )); then
+                local stale="$STATE_DIR/$name.lock.stale.$$"
+                if mv "$lock" "$stale" 2>/dev/null; then
+                    log "[$name] lock timed out, breaking it."
+                    rmdir "$stale" 2>/dev/null
+                fi
+            fi
         fi
     fi
 
@@ -132,48 +192,64 @@ _with_lock() {
         return 1
     fi
 
-    trap 'rmdir "$lock" 2>/dev/null' EXIT INT TERM
+    _ACTIVE_LOCK="$lock"
+    trap '_release_lock' EXIT
+    trap '_release_lock; exit 130' INT
+    trap '_release_lock; exit 143' TERM
+
     "$action" "$name" "$@"
     local ret=$?
-    
-    rmdir "$lock" 2>/dev/null
+
+    _release_lock
     trap - EXIT INT TERM
-    return $ret
+    return "$ret"
 }
 
 _check_process() {
-    local name=$1
+    local name="$1"
     local pfile="$STATE_DIR/$name.pid"
     [ ! -f "$pfile" ] && return 1
 
-    local content=$(cat "$pfile")
-    local s_pid=$(echo "$content" | cut -d: -f1)
-    local s_mark=$(echo "$content" | cut -d: -f2)
+    local s_pid s_mark
+    IFS=: read -r s_pid s_mark < "$pfile"
+    [ -z "$s_mark" ] && return 1
 
-    if [[ -z "$s_pid" ]]; then
-        local ghost_pid=""
-        
+    if [ -z "$s_pid" ]; then
+        local ghost_pid="" cand
+
         if [[ "$OSTYPE" == "freebsd"* ]]; then
             if command -v procstat >/dev/null 2>&1; then
-                ghost_pid=$(procstat -ea 2>/dev/null | grep "$MARKER_NAME=$s_mark" | awk '{print $1}' | head -n 1)
+                while read -r cand; do
+                    if _get_marker "$cand" && [[ "$REPLY" == "$s_mark" ]]; then
+                        ghost_pid="$cand"
+                        break
+                    fi
+                done < <(procstat -ea 2>/dev/null | awk -v pat="$MARKER_NAME=$s_mark" 'index($0, pat) {print $1}')
             fi
         else
-            local match_file=$(grep -al "$MARKER_NAME=$s_mark" /proc/[0-9]*/environ 2>/dev/null | head -n 1)
-            if [ -n "$match_file" ]; then
-                ghost_pid=$(echo "$match_file" | awk -F/ '{print $3}')
-            fi
+            local match_file
+            while IFS= read -r match_file; do
+                cand="${match_file#/proc/}"
+                cand="${cand%/environ}"
+                if _get_marker "$cand" && [[ "$REPLY" == "$s_mark" ]]; then
+                    ghost_pid="$cand"
+                    break
+                fi
+            done < <(grep -al "$MARKER_NAME=$s_mark" /proc/[0-9]*/environ 2>/dev/null)
         fi
 
         if [ -n "$ghost_pid" ]; then
-            echo "$ghost_pid:$s_mark" > "$pfile"
+            printf '%s:%s\n' "$ghost_pid" "$s_mark" > "$pfile.tmp"
+            mv "$pfile.tmp" "$pfile"
             return 0
         fi
         return 1
     fi
 
+    [[ "$s_pid" =~ ^[0-9]+$ ]] || return 1
+
     if kill -0 "$s_pid" 2>/dev/null; then
-        local current_mark=$(_get_marker "$s_pid")
-        if [[ "$current_mark" == "$s_mark" ]]; then
+        if _get_marker "$s_pid" && [[ "$REPLY" == "$s_mark" ]]; then
             return 0
         fi
     fi
@@ -181,27 +257,33 @@ _check_process() {
 }
 
 _do_start() {
-    local name=$1; shift; local output=$1; shift
+    local name="$1" output="$2"; shift 2
     local pfile="$STATE_DIR/$name.pid"
-    
     local cmd_bin="$1"
     local bin_file=""
-    
+    local is_script=0
+
     if _check_process "$name"; then
         log "[$name] already running"
         return 0
     fi
 
-    output=$(_trim "$output")
+    _trim "$output"; output="$REPLY"
 
     if [ -z "$output" ]; then
         output="/dev/null"
     else
-        output=$(bash -c "echo $output")
-        if [[ "$output" != "/dev/null" ]]; then
-            local log_dir=$(dirname "$output")
+        output=$(bash -c "printf '%s' $output")
+        if [ -z "$output" ]; then
+            output="/dev/null"
+        elif [[ "$output" != "/dev/null" ]]; then
+            local log_dir
+            log_dir=$(dirname "$output")
             if [ ! -d "$log_dir" ]; then
-                mkdir -p "$log_dir"
+                mkdir -p "$log_dir" || {
+                    log "[$name] failed to create log dir: $log_dir"
+                    return 1
+                }
             fi
         fi
     fi
@@ -212,58 +294,99 @@ _do_start() {
             log "[$name] download URL is empty"
             return 1
         fi
-        bin_file="$STATE_DIR/$name"
+        mkdir -p "$STATE_DIR/.bin" || return 1
+        bin_file="$STATE_DIR/.bin/$name"
         rm -f "$bin_file"
         if ! _download_file "$url" "$bin_file"; then
             log "[$name] download failed"
             return 1
         fi
-        chmod +x "$bin_file"
+        chmod +x "$bin_file" || { rm -f "$bin_file"; return 1; }
+
+        local magic=""
+        LC_ALL=C IFS= read -r -n 2 magic < "$bin_file" 2>/dev/null
+        [[ "$magic" == "#!" ]] && is_script=1
+
         shift
         set -- "$bin_file" "$@"
     fi
 
-    local marker="$(date +%s)_${RANDOM}${RANDOM}${RANDOM}"
-    echo ":$marker" > "$pfile.tmp"
+    local now marker new_pid
+    _now_epoch; now=$REPLY
+    marker="${now}_${RANDOM}${RANDOM}${RANDOM}"
+    printf ':%s\n' "$marker" > "$pfile.tmp"
     mv "$pfile.tmp" "$pfile"
-    export "$MARKER_NAME"="$marker"
 
-    nohup bash -c 'exec "$@"' -- "$@" < /dev/null >> "$output" 2>&1 &
-    local new_pid=$!
-    
-    echo "$new_pid:$marker" > "$pfile.tmp"
+    if [ -n "$bin_file" ] && [ "$is_script" -eq 1 ] && [ -r "/proc/self/fd/0" ]; then
+        # Script on Linux: hold inode via open FD, unlink BEFORE exec.
+        # The interpreter reads /proc/self/fd/$bin_fd directly — zero race, zero sleep.
+        local bin_fd
+        exec {bin_fd}< "$bin_file" || { rm -f "$bin_file"; return 1; }
+        rm -f "$bin_file"
+        shift
+        (
+            trap '' HUP
+            export "$MARKER_NAME=$marker"
+            exec "/proc/self/fd/$bin_fd" "$@"
+        ) < /dev/null >> "$output" 2>&1 &
+        new_pid=$!
+        exec {bin_fd}<&-
+        bin_file=""
+    else
+        # Direct subshell exec (no nohup/bash -c wrapper):
+        # target environ is updated atomically only when execve("$@") completes.
+        (
+            trap '' HUP
+            export "$MARKER_NAME=$marker"
+            exec "$@"
+        ) < /dev/null >> "$output" 2>&1 &
+        new_pid=$!
+    fi
+
+    printf '%s:%s\n' "$new_pid" "$marker" > "$pfile.tmp"
     mv "$pfile.tmp" "$pfile"
     log "[$name] started (pid: $new_pid)"
 
     if [ -n "$bin_file" ]; then
-        # Wait for the process to be alive, then delete the binary.
-        # Poll with marker check: once the process has our env marker,
-        # exec is safely complete (ELF in memory, script interpreter loaded).
-        local deadline=$(( $(date +%s) + 2 ))
-        while [ $(date +%s) -le $deadline ]; do
-            if kill -0 "$new_pid" 2>/dev/null; then
-                local actual_mark=$(_get_marker "$new_pid" 2>/dev/null || true)
-                if [ -n "$actual_mark" ]; then
-                    break
-                fi
+        # Wait until execve completes (exact marker match in target environ)
+        # or child exits early. For ELF binaries, image is already mapped -> safe to unlink now.
+        local deadline
+        _now_epoch; deadline=$((REPLY + 5))
+        while kill -0 "$new_pid" 2>/dev/null; do
+            if _get_marker "$new_pid" && [[ "$REPLY" == "$marker" ]]; then
+                break
             fi
-            sleep 0.1
+            _now_epoch
+            (( REPLY >= deadline )) && break
+            sleep 0.02 2>/dev/null || sleep 1
         done
-        sleep 0.2
+
+        # Fallback only for shebang scripts on systems without /proc/self/fd (e.g. FreeBSD).
+        if [ "$is_script" -eq 1 ] && kill -0 "$new_pid" 2>/dev/null; then
+            sleep 0.2 2>/dev/null || sleep 1
+        fi
         rm -f "$bin_file" 2>/dev/null
     fi
 }
 
 _do_stop() {
-    local name=$1; local pfile="$STATE_DIR/$name.pid"
+    local name="$1"
+    local pfile="$STATE_DIR/$name.pid"
     if _check_process "$name"; then
-        local pid=$(cat "$pfile" | cut -d: -f1)
-        kill "$pid"
+        local pid s_mark
+        IFS=: read -r pid s_mark < "$pfile"
+        kill "$pid" 2>/dev/null
         local retry=0
-        while kill -0 "$pid" 2>/dev/null && [ $retry -lt $KILL_WAIT ]; do
-            sleep 1; ((retry++))
+        while kill -0 "$pid" 2>/dev/null && (( retry < KILL_WAIT )); do
+            if ! _get_marker "$pid" || [[ "$REPLY" != "$s_mark" ]]; then
+                break
+            fi
+            sleep 1
+            ((retry++))
         done
-        [ $retry -eq $KILL_WAIT ] && kill -9 "$pid"
+        if kill -0 "$pid" 2>/dev/null && _get_marker "$pid" && [[ "$REPLY" == "$s_mark" ]]; then
+            kill -9 "$pid" 2>/dev/null
+        fi
         rm -f "$pfile"
         log "[$name] stopped"
     else
@@ -273,9 +396,11 @@ _do_stop() {
 }
 
 _do_status_print() {
-    local name=$1
+    local name="$1"
+    local pfile="$STATE_DIR/$name.pid"
     if _check_process "$name"; then
-        local pid=$(cat $name.pid | cut -d: -f1)
+        local pid _
+        IFS=: read -r pid _ < "$pfile"
         printf "%-20s %-10s %s\n" "[$name]" "RUNNING" "(pid: $pid)"
     else
         printf "%-20s %-10s\n" "[$name]" "DOWN"
@@ -284,15 +409,16 @@ _do_status_print() {
 
 _validate_and_start() {
     local line="$1"
-    
-    if [[ "$line" =~ ^[[:space:]]*# ]]; then return 1; fi
-    if [[ "$line" != *"|"* ]]; then return 1; fi
 
+    [[ "$line" =~ ^[[:space:]]*# ]] && return 1
+    [[ "$line" != *"|"* ]] && return 1
+
+    local name output cmd
     IFS='|' read -r name output cmd <<< "$line"
 
-    name=$(_trim "$name")
-    output=$(_trim "$output")
-    cmd=$(_trim "$cmd")
+    _trim "$name"; name="$REPLY"
+    _trim "$output"; output="$REPLY"
+    _trim "$cmd"; cmd="$REPLY"
 
     [ -z "$name" ] || [ -z "$cmd" ] && return 1
 
@@ -301,100 +427,144 @@ _validate_and_start() {
         return 1
     fi
 
-    local cmd_args=()
-    if [ -n "$cmd" ]; then
-        while IFS= read -r -d '' arg; do
-            cmd_args+=("$arg")
-        done < <(bash -c "set -- $cmd; for x in \"\$@\"; do printf \"%s\0\" \"\$x\"; done")
+    local cmd_args=() arg
+    while IFS= read -r -d '' arg; do
+        cmd_args+=("$arg")
+    done < <(bash -c "set -- $cmd; for x in \"\$@\"; do printf '%s\0' \"\$x\"; done" 2>/dev/null)
+
+    if [ ${#cmd_args[@]} -eq 0 ]; then
+        log "[$name] error: failed to parse command"
+        return 1
     fi
-    
+
     _with_lock "$name" "_do_start" "$output" "${cmd_args[@]}"
 }
 
 start() {
+    local ret=0
     if [ $# -eq 0 ]; then
-        [ ! -f "$CONFIG_FILE" ] && return
-        
+        [ ! -f "$CONFIG_FILE" ] && return 0
+
         if ! _scan_config_integrity; then
             log "start aborted due to config errors"
             return 1
         fi
 
-        while read -r config; do
-            local trimmed=$(_trim "$config")
+        local config trimmed
+        while IFS= read -r config || [ -n "$config" ]; do
+            _trim "$config"; trimmed="$REPLY"
             [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
-            _validate_and_start "$config"
+            _validate_and_start "$config" || ret=1
         done < "$CONFIG_FILE"
     else
+        if [ ! -f "$CONFIG_FILE" ]; then
+            log "no config found"
+            return 1
+        fi
+        local name
         for name in "$@"; do
-            local cfg=$(grep -E "^[[:space:]]*$name[[:space:]]*\|" "$CONFIG_FILE" | head -n 1)
-            [ -n "$cfg" ] && _validate_and_start "$cfg" || log "no config: $name"
+            if ! _is_valid_name "$name"; then
+                log "error: invalid name '$name'. Allowed: [a-zA-Z0-9._-]"
+                ret=1
+                continue
+            fi
+            if _find_config_line "$name"; then
+                _validate_and_start "$REPLY" || ret=1
+            else
+                log "no config: $name"
+                ret=1
+            fi
         done
     fi
+    return "$ret"
 }
 
 stop() {
+    local ret=0
     if [ $# -eq 0 ]; then
-        for pf in *.pid; do
+        local pf name
+        for pf in "$STATE_DIR"/*.pid; do
             [ ! -f "$pf" ] && continue
-            _with_lock "${pf%.*}" "_do_stop"
+            name="${pf##*/}"
+            name="${name%.pid}"
+            _with_lock "$name" "_do_stop" || ret=1
         done
     else
-        for n in "$@"; do _with_lock "$n" "_do_stop"; done
+        local n
+        for n in "$@"; do
+            _with_lock "$n" "_do_stop" || ret=1
+        done
     fi
+    return "$ret"
 }
 
 restart() {
+    local ret=0
     if [ $# -eq 0 ]; then
-        stop
-        start
+        stop || ret=1
+        start || ret=1
     else
-        [ ! -f "$CONFIG_FILE" ] && { log "no config found"; return; }
+        if [ ! -f "$CONFIG_FILE" ]; then
+            log "no config found"
+            return 1
+        fi
+        local name
         for name in "$@"; do
-            local cfg=$(grep -E "^[[:space:]]*$name[[:space:]]*\|" "$CONFIG_FILE" | head -n 1)
-            if [ -z "$cfg" ]; then
-                log "no config found for $name"
+            if ! _is_valid_name "$name"; then
+                log "error: invalid name '$name'. Allowed: [a-zA-Z0-9._-]"
+                ret=1
+                continue
+            fi
+            if _find_config_line "$name"; then
+                local cfg="$REPLY"
+                _with_lock "$name" "_do_stop" || ret=1
+                _validate_and_start "$cfg" || ret=1
             else
-                _with_lock "$name" "_do_stop"
-                _validate_and_start "$cfg"
+                log "no config found for $name"
+                ret=1
             fi
         done
     fi
+    return "$ret"
 }
 
 status() {
-    TZ=$LOG_TZ date "$DATE_FMT"
+    _now_str
+    local ret=0
     if [ $# -eq 0 ]; then
-        local all_names=""
+        local all_names="" line n pf
         if [ -f "$CONFIG_FILE" ]; then
-            while read -r line; do
+            while IFS= read -r line || [ -n "$line" ]; do
                 [[ "$line" =~ ^[[:space:]]*# ]] && continue
                 [[ "$line" != *"|"* ]] && continue
-                local n="${line%%|*}"
-                n=$(_trim "$n")
-                [ -n "$n" ] && all_names="$all_names$n"$'\n'
+                _trim "${line%%|*}"; n="$REPLY"
+                [ -n "$n" ] && all_names+="$n"$'\n'
             done < "$CONFIG_FILE"
         fi
-        
-        for pf in *.pid; do
+
+        for pf in "$STATE_DIR"/*.pid; do
             if [ -f "$pf" ]; then
-                all_names="$all_names${pf%.pid}"$'\n'
+                n="${pf##*/}"
+                all_names+="${n%.pid}"$'\n'
             fi
         done
-        
+
         if [ -n "$all_names" ]; then
-            echo "$all_names" | sort -u | while read -r name; do
+            local name
+            while IFS= read -r name; do
                 [ -z "$name" ] && continue
-                _with_lock "$name" "_do_status_print"
-            done
+                _with_lock "$name" "_do_status_print" || ret=1
+            done < <(printf '%s' "$all_names" | sort -u)
         else
             log "no services configured or running"
         fi
     else
+        local name
         for name in "$@"; do
-            _with_lock "$name" "_do_status_print"
+            _with_lock "$name" "_do_status_print" || ret=1
         done
     fi
+    return "$ret"
 }
 
 if [ $# -eq 0 ]; then
@@ -407,6 +577,6 @@ else
         "restart") restart "$@" ;;
         "status")  status "$@" ;;
         "run")     _validate_and_start "$*" ;;
-        *)         echo "Invalid command: $cmd" ;;
+        *)         echo "Invalid command: $cmd"; exit 1 ;;
     esac
 fi
